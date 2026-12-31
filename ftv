@@ -2,6 +2,7 @@
 """ftv - Control your Amazon Fire TV via ADB."""
 
 import json
+import shlex
 import subprocess
 import sys
 import time
@@ -82,8 +83,11 @@ def load_cfg():
     """Read config, migrating legacy {"ip": ...} on the fly."""
     try:
         cfg = json.loads(CONFIG_FILE.read_text())
-    except (FileNotFoundError, json.JSONDecodeError):
+    except FileNotFoundError:
         return {"devices": {}, "default": None}
+    except json.JSONDecodeError as e:
+        # Don't treat as empty: the next save would wipe every device.
+        sys.exit(f"Error: invalid config {CONFIG_FILE}: {e}\nFix or delete it.")
     if "ip" in cfg and "devices" not in cfg:
         # Migrate legacy single-IP config in memory; persisted on next
         # save_device(). Upgrade: drop once all users have migrated.
@@ -117,33 +121,40 @@ def save_device(alias, ip, make_default=True):
     print(f"Saved {alias}: {ip}" + (" (default)" if cfg["default"] == alias else ""))
 
 
-def connected():
-    ip = get_ip()
-    if not ip:
-        return False
+def device_state(ip):
+    """State reported by `adb devices` ("device", "unauthorized"...) or ""."""
     r = adb("devices", capture_output=True, check=False)
-    target = f"{ip}:{PORT}"
-    return any(target in line and line.rstrip().endswith("\tdevice")
-               for line in r.stdout.splitlines())
+    for line in r.stdout.splitlines():
+        serial, _, state = line.partition("\t")
+        if serial == f"{ip}:{PORT}":
+            return state.strip()
+    return ""
 
 
 def ensure_connected():
     ip = get_ip()
     if not ip:
         sys.exit("Error: no IP configured. Use: ftv set-ip <IP>")
-    if not connected():
-        print(f"Connecting to {ip}:{PORT}...", file=sys.stderr)
-        adb("connect", f"{ip}:{PORT}", check=False, capture_output=True)
-        if not connected():
-            sys.exit(
-                f"Error: could not connect to {ip}:{PORT}\n"
-                "Make sure the Fire TV is on and ADB Debugging is enabled."
-            )
+    if device_state(ip) == "device":
+        return
+    print(f"Connecting to {ip}:{PORT}...", file=sys.stderr)
+    adb("connect", f"{ip}:{PORT}", check=False, capture_output=True)
+    state = device_state(ip)
+    if state in ("unauthorized", "authorizing"):
+        sys.exit(
+            f"Error: {ip}:{PORT} has not authorized this computer.\n"
+            "Accept the \"Allow USB debugging?\" dialog on the TV and retry."
+        )
+    if state != "device":
+        sys.exit(
+            f"Error: could not connect to {ip}:{PORT}\n"
+            "Make sure the Fire TV is on and ADB Debugging is enabled."
+        )
 
 
-def keyevent(code):
+def keyevent(*codes):
     ensure_connected()
-    adb("shell", "input", "keyevent", code)
+    adb("shell", "input", "keyevent", *codes)
 
 
 # on/off force a sleep↔wake transition so the Fire TV's HDMI control fires
@@ -175,6 +186,7 @@ def cmd_on():
 
 
 def cmd_off():
+    ensure_connected()  # else wakefulness reads Unknown and CEC is skipped
     if _wakefulness() == "Asleep":
         keyevent("KEYCODE_WAKEUP")  # force transition: SLEEP alone sends no CEC
         time.sleep(1)
@@ -203,23 +215,28 @@ def cmd_status():
     adb("devices", "-l")
 
 
+def active_alias(cfg):
+    """Alias targeted by this run: the alias prefix if given, else the default."""
+    if _OVERRIDE_IP:
+        for alias, ip in cfg["devices"].items():
+            if ip == _OVERRIDE_IP:
+                return alias
+    return cfg.get("default")
+
+
 def cmd_set_ip(ip):
-    # Backward compat: set-ip => add default + use default.
     cfg = load_cfg()
-    cfg["devices"]["default"] = ip
-    cfg["default"] = "default"
+    alias = active_alias(cfg) or "default"
+    cfg["devices"][alias] = ip
+    if not cfg.get("default"):
+        cfg["default"] = alias
     save_cfg(cfg)
-    print(f"IP saved: {ip}")
+    print(f"IP saved: {ip} ({alias})")
 
 
 def cmd_ip():
     cfg = load_cfg()
-    # Derive the active alias from override or cfg.default; both index into
-    # cfg["devices"]. Override path only matters for alias-prefixed dispatch.
-    alias = _OVERRIDE_IP and next(
-        (a for a, ip in cfg["devices"].items() if ip == _OVERRIDE_IP),
-        cfg.get("default"),
-    ) or cfg.get("default")
+    alias = active_alias(cfg)
     ip = get_ip()
     if ip:
         label = f" ({alias})" if alias and alias != "default" else ""
@@ -281,8 +298,13 @@ def cmd_rm(alias):
 
 
 def cmd_type(text):
+    if not text.isascii():
+        sys.exit("Error: Android's `input text` only supports ASCII "
+                 "(no accents, ñ or emoji).")
     ensure_connected()
-    adb("shell", "input", "text", text)
+    # adb hands the command to the device shell, so quote it; `input text`
+    # takes %s as a space.
+    adb("shell", "input", "text", shlex.quote(text.replace(" ", "%s")))
 
 
 def cmd_screenshot(path=None):
@@ -300,10 +322,11 @@ def cmd_screenshot(path=None):
 
 def cmd_launch(pkg):
     ensure_connected()
-    # Try monkey first (standard LAUNCHER category)
+    # Try monkey first. TV apps may only expose LEANBACK_LAUNCHER.
     r = adb(
         "shell", "monkey", "-p", pkg,
-        "-c", "android.intent.category.LAUNCHER", "1",
+        "-c", "android.intent.category.LAUNCHER",
+        "-c", "android.intent.category.LEANBACK_LAUNCHER", "1",
         capture_output=True, check=False,
     )
     if r.returncode == 0:
@@ -426,14 +449,12 @@ def cmd_stream(path):
 
             return _Lim()
 
-    # Kill stale server from a previous run; without this, rebinding fails with
-    # EADDRINUSE after Ctrl+C leaves threads alive. Try macOS/BSD lsof first,
-    # fall back to Linux fuser if lsof is missing.
-    subprocess.run(
-        ["sh", "-c", f"lsof -ti :{port} | xargs kill -9 2>/dev/null || "
-                     f"fuser -k {port}/tcp 2>/dev/null"],
-    )
-    with http.server.ThreadingHTTPServer(("", port), _RangeHandler) as httpd:
+    try:
+        httpd = http.server.ThreadingHTTPServer(("", port), _RangeHandler)
+    except OSError as e:
+        sys.exit(f"Error: could not listen on port {port}: {e}\n"
+                 "Is another 'ftv stream' running?")
+    with httpd:
         # Force-stop VLC first: a stale VLC process can't reinitialize its
         # NativeWindow video surface, causing instant crash on replay.
         adb("shell", "am", "force-stop", "org.videolan.vlc",
@@ -441,8 +462,13 @@ def cmd_stream(path):
         time.sleep(0.5)
         # Launch VLC AFTER the server is listening, so VLC's first connection
         # doesn't get refused.
-        adb("shell", "am", "start", "-a", "android.intent.action.VIEW",
-            "-d", url, "-t", "video/*", capture_output=True, check=False)
+        r = adb("shell", "am", "start", "-a", "android.intent.action.VIEW",
+                "-d", url, "-t", "video/*", capture_output=True, check=False)
+        # am start can exit 0 even when it fails, so check its output too.
+        out = r.stdout + r.stderr
+        if r.returncode != 0 or "Error:" in out:
+            sys.exit("Error: could not open the video on the Fire TV. "
+                     f"Is VLC installed?\n{out.strip()}")
         print(f"Serving on {url}")
         print("Press Ctrl+C to stop.")
         try:
@@ -466,7 +492,7 @@ CONNECTION:
   ftv connect               Connect to the default Fire TV
   ftv disconnect            Disconnect
   ftv status                Connection status (adb devices)
-  ftv set-ip <IP>           Save IP as the default device (legacy)
+  ftv set-ip <IP>           Set the default device's IP
   ftv ip                    Show the default device's IP
 
 NAVIGATION (remote control):
@@ -475,6 +501,7 @@ NAVIGATION (remote control):
   ftv back                  Back
   ftv home                  Home
   ftv menu                  Menu
+  ftv down down ok          Keys can be chained (any key command)
 
 MEDIA:
   ftv play                  Play/Pause
@@ -487,7 +514,7 @@ MEDIA:
   ftv mute                  Mute
 
 KEYBOARD:
-  ftv type "<text>"         Type text
+  ftv type "<text>"         Type text (ASCII only)
   ftv enter                 Enter
   ftv del                   Delete
 
@@ -542,7 +569,11 @@ def main():
                 sys.exit(f"Usage: ftv {sys.argv[1]} <command> [args]")
 
     if cmd in KEYEVENTS:
-        keyevent(KEYEVENTS[cmd])
+        for key in args:
+            if key not in KEYEVENTS:
+                sys.exit(f"Error: '{key}' is not a key. "
+                         "Only keys can be chained, e.g. ftv down down ok")
+        keyevent(*(KEYEVENTS[key] for key in [cmd, *args]))
     elif cmd in ("on", "wake"):
         cmd_on()
     elif cmd in ("off", "sleep"):

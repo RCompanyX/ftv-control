@@ -43,12 +43,13 @@ IP is stored in `~/.config/ftv/config.json` (not in the repo).
 ## Script architecture
 
 `ftv` uses subcommand dispatch in `main()` (bottom of file). Most subcommands
-call `ftv_keyevent` which wraps `adb shell input keyevent`.
+call `keyevent` which wraps `adb shell input keyevent`.
 
-`ftv launch` has a two-stage fallback: it tries `monkey` with the LAUNCHER
-category first, then falls back to resolving the app's MAIN activity via
-`dumpsys` and launching with `am start`. This fallback exists because some
-Fire TV apps (e.g. streaming apps) don't expose a LAUNCHER category.
+`ftv launch` has a two-stage fallback: it tries `monkey` with the LAUNCHER and
+LEANBACK_LAUNCHER categories first, then falls back to the first component
+listed for the app in `dumpsys` and launches it with `am start`. The fallback
+is for apps that expose neither category; that component may not be the MAIN
+activity.
 
 `ftv stream` deduces the host's LAN IP with a no-send UDP socket trick,
 launches VLC on the Fire TV with an `am start VIEW` intent pointing at an
