@@ -5,15 +5,16 @@ Guidance for AI / contributor sessions working in this repo.
 ## What this repo is
 
 A single Python script (`ftv`) that controls an Amazon Fire TV via ADB over WiFi.
-No build system, no tests, no lint, no dependencies beyond Python 3 and `adb`.
-The script is the only artifact.
+No build system, no lint, no dependencies beyond Python 3 and `adb`.
+The script is the only artifact; unit tests live in `tests/`.
 
 ## Verification
 
-There is no test suite. Verify changes in two steps:
+Verify changes in three steps:
 
 1. **Syntax check:** `python3 -m py_compile ftv`
-2. **Manual test against a live Fire TV:** copy the script to the working
+2. **Unit tests:** `python3 -m unittest discover -s tests -v`
+3. **Manual test against a live Fire TV:** copy the script to the working
    location and run a subcommand:
    ```sh
    cp ftv ~/bin/ftv && ~/bin/ftv status
@@ -43,17 +44,18 @@ IP is stored in `~/.config/ftv/config.json` (not in the repo).
 ## Script architecture
 
 `ftv` uses subcommand dispatch in `main()` (bottom of file). Most subcommands
-call `ftv_keyevent` which wraps `adb shell input keyevent`.
+call `keyevent` which wraps `adb shell input keyevent`.
 
-`ftv launch` has a two-stage fallback: it tries `monkey` with the LAUNCHER
-category first, then falls back to resolving the app's MAIN activity via
-`dumpsys` and launching with `am start`. This fallback exists because some
-Fire TV apps (e.g. streaming apps) don't expose a LAUNCHER category.
+`ftv launch` has a two-stage fallback: it tries `monkey` with the LAUNCHER and
+LEANBACK_LAUNCHER categories first, then falls back to resolving the app's
+MAIN activity via `cmd package resolve-activity` and launching it with
+`am start`. The fallback is for apps that expose neither category.
 
 `ftv stream` deduces the host's LAN IP with a no-send UDP socket trick,
 launches VLC on the Fire TV with an `am start VIEW` intent pointing at an
-`http.server` it runs on port 8765, and blocks serving the file until
-interrupted. Port is fixed; raise as an arg if it ever clashes.
+`http.server` it runs on port 8765 (optional second argument), and blocks
+serving the file until interrupted. The server binds to the LAN IP and only
+answers on a random tokenized path.
 
 ## Repo
 

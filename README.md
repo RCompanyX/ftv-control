@@ -24,7 +24,7 @@ screenshots, and more — all from your Mac or Linux terminal over WiFi.
 - [`adb`](https://developer.android.com/tools/releases/platform-tools) (Android Platform Tools)
 - An Amazon Fire TV (Stick / Cube / Edition TV) with **ADB Debugging** enabled
 - Both devices on the **same WiFi network**
-- Python 3.6+
+- Python 3.7+
 
 ## Installation
 
@@ -147,7 +147,7 @@ ftv <subcommand> [arguments]
 | `ftv connect` | Connect to the default Fire TV |
 | `ftv disconnect` | Disconnect |
 | `ftv status` | Show connection status (`adb devices -l`) |
-| `ftv set-ip <IP>` | Save IP as the default device (legacy) |
+| `ftv set-ip <IP>` | Set the default device's IP |
 | `ftv ip` | Show the default device's IP |
 
 ### Navigation (remote control)
@@ -159,6 +159,12 @@ ftv <subcommand> [arguments]
 | `ftv back` | Back |
 | `ftv home` | Home |
 | `ftv menu` | Menu |
+
+Key commands (navigation, media, `enter`, `del`, `toggle`) can be chained:
+
+```sh
+ftv down down ok
+```
 
 ### Media
 
@@ -177,7 +183,7 @@ ftv <subcommand> [arguments]
 
 | Command | Description |
 |---------|-------------|
-| `ftv type "<text>"` | Type text |
+| `ftv type "<text>"` | Type text (ASCII only: Android's `input text` rejects accents and emoji) |
 | `ftv enter` | Enter |
 | `ftv del` | Delete |
 
@@ -209,12 +215,19 @@ ftv <subcommand> [arguments]
 
 | Command | Description |
 |---------|-------------|
-| `ftv stream <video-file>` | Stream a local video file to VLC on the Fire TV |
+| `ftv stream <video-file> [port]` | Stream a local video file to VLC on the Fire TV |
 
 `ftv stream` starts a temporary HTTP server on your machine and opens the file
 in VLC on the Fire TV, so the video plays over the network without copying it
 to the device's limited storage. VLC must be installed on the Fire TV. Stop the
 server with `Ctrl+C` when you're done watching.
+
+The server listens on the Fire TV-facing LAN address and uses an unguessable,
+temporary URL. If port `8765` is already in use, choose another port:
+
+```sh
+ftv stream ~/Videos/video.mkv 8766
+```
 
 ### Other
 
@@ -261,14 +274,26 @@ If a command is run while the ADB connection has dropped, `ftv` automatically
 attempts to reconnect before sending the command — so you don't need to run
 `ftv connect` manually after the Fire TV reboots or the WiFi blips.
 
+## Testing
+
+Run the dependency-free unit tests with:
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+To test a connected Fire TV manually, copy the repository script to its live
+location and run a subcommand such as `ftv status`.
+
 ## Notes
 
 - If your Fire TV's IP changes (e.g. due to DHCP), update it with
-  `ftv set-ip <new-IP>`.
+  `ftv set-ip <new-IP>`, or `ftv <alias> set-ip <new-IP>` for a device other
+  than the default.
 - For playing local video files, use `ftv stream` (requires VLC on the Fire TV).
-- `ftv launch` tries the standard `monkey` launcher first; if that fails
-  (some Fire TV apps don't expose a LAUNCHER category), it automatically
-  resolves the app's MAIN activity and launches it via `am start`.
+- `ftv launch` tries `monkey` first, with the LAUNCHER and LEANBACK_LAUNCHER
+  (TV) categories; if the app exposes neither, it resolves the app's MAIN
+  activity and launches it via `am start`.
 
 ## License
 
